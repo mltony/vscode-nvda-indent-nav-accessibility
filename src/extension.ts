@@ -1,11 +1,35 @@
 import * as vscode from 'vscode';
-import { writeFileSync } from 'fs';
+import { chmodSync, unlinkSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import * as net from 'net';
-import { execSync } from 'child_process';
 
 const DEBUG = false;
-const MYLOG_FILE_NAME = 'H:\\1.txt';
+const MYLOG_FILE_NAME = process.platform === 'win32'
+	? 'H:\\1.txt'
+	: join(tmpdir(), 'vscode-indent-nav.log');
+
+const BRIDGE_PREFIX = 'VSCodeIndentNavBridge';
+let bridgeServer: net.Server | undefined;
+let bridgeSocketPath: string | undefined;
+
+function getBridgeSocketPath(pid: number): string {
+	if (process.platform === 'win32') {
+		return `\\\\.\\pipe\\${BRIDGE_PREFIX}${pid}`;
+	}
+	const dir = process.env.XDG_RUNTIME_DIR || tmpdir();
+	return join(dir, `${BRIDGE_PREFIX}${pid}`);
+}
+
+function cleanupBridgeSocket() {
+	if (process.platform !== 'win32' && bridgeSocketPath) {
+		try {
+			unlinkSync(bridgeSocketPath);
+		} catch {
+			// Ignore ENOENT or already-removed socket.
+		}
+	}
+}
 
 function initLogFile() {
 	if (DEBUG) {
@@ -142,7 +166,7 @@ function getStatus(json: any): any {
 	return {
 		'result': {
 			'focused': vscode.window.state.focused,
-			'activeTextEditorPresent': vscode.window.activeTextEditor !== null,
+			'activeTextEditorPresent': vscode.window.activeTextEditor !== undefined,
 			'title': process.title,
 			'extensionVersion': getExtensionVersion(),
 			'vscodeVersion': vscode.version,
@@ -177,6 +201,8 @@ function handleRequest(json: any): any {
 			return setSelectionOffsets(json);
 		case 'getStatus':
 			return getStatus(json);
+		default:
+			throw new Error(`Unknown command: ${String(command)}`);
 	}
 }
 
@@ -195,20 +221,26 @@ export function activate(context: vscode.ExtensionContext) {
 	initLogFile();
 	mylog("Initializing!");
 
-	// Create a named pipe server
+	// Create a named pipe (Windows) or Unix domain socket (Linux/POSIX) server
 	const server = net.createServer((socket) => {
 		let buffer = Buffer.alloc(0);
 		let expectedLength = -1;
 		socket.on('data', (data) => {
 			mylog('Received data: ' + data.toString());
 			buffer = Buffer.concat([buffer, data]);
-			if (expectedLength === -1 && buffer.length >= 4) {
-				expectedLength = buffer.readUInt32LE(0);
-				buffer = buffer.slice(4);
-				mylog(`Read length token ${expectedLength}`);
-			}
-			if (expectedLength !== -1 && buffer.length >= expectedLength) {
-				const jsonString = buffer.slice(0, expectedLength).toString();
+			while (true) {
+				if (expectedLength === -1) {
+					if (buffer.length < 4) {
+						return;
+					}
+					expectedLength = buffer.readUInt32LE(0);
+					buffer = buffer.slice(4);
+					mylog(`Read length token ${expectedLength}`);
+				}
+				if (buffer.length < expectedLength) {
+					return;
+				}
+				const jsonString = buffer.slice(0, expectedLength).toString('utf-8');
 				mylog(`Read request ${jsonString}`);
 				buffer = buffer.slice(expectedLength);
 				expectedLength = -1;
@@ -216,24 +248,18 @@ export function activate(context: vscode.ExtensionContext) {
 				try {
 					requestJson = JSON.parse(jsonString);
 				} catch (error) {
-					let msg = "Unknown error";
-					if (error instanceof Error) {
-						msg = error.toString();
-					}
+					const msg = error instanceof Error ? error.toString() : "Unknown error";
 					mylog('Error parsing JSON:' + msg);
 					socket.write(packJsonResponse({'error': msg}));
-					return;
+					continue;
 				}
 				try {
 					responseJson = handleRequest(requestJson);
 				} catch (error) {
-					let msg = "Unknown error";
-					if (error instanceof Error) {
-						msg = error.toString();
-					}
+					const msg = error instanceof Error ? error.toString() : "Unknown error";
 					mylog('Error handling request:' + msg);
 					socket.write(packJsonResponse({'error': msg}));
-					return;
+					continue;
 				}
 				mylog('Computed response: ' + JSON.stringify(responseJson));
 				socket.write(packJsonResponse(responseJson));
@@ -243,13 +269,30 @@ export function activate(context: vscode.ExtensionContext) {
 			mylog('Client disconnected');
 		});
 	});
-	const pid = process.pid;
-	const pipeName = `\\\\.\\pipe\\VSCodeIndentNavBridge${pid}`;
-	server.listen(pipeName, () => {
-		mylog(`Server listening on ${pipeName}`);
+	bridgeServer = server;
+	bridgeSocketPath = getBridgeSocketPath(process.pid);
+	cleanupBridgeSocket();
+	server.listen(bridgeSocketPath, () => {
+		if (process.platform !== 'win32' && bridgeSocketPath) {
+			try {
+				chmodSync(bridgeSocketPath, 0o600);
+			} catch {
+				// Best effort permission hardening.
+			}
+		}
+		mylog(`Server listening on ${bridgeSocketPath}`);
+	});
+	context.subscriptions.push({
+		dispose: () => deactivate(),
 	});
 }
 
 export function deactivate() {
 	mylog("deactivate");
+	if (bridgeServer) {
+		bridgeServer.close();
+		bridgeServer = undefined;
+	}
+	cleanupBridgeSocket();
+	bridgeSocketPath = undefined;
 }

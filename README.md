@@ -9,14 +9,32 @@ This extension creates a named pipe and acts as a server communicating with clie
 
 ## Requirements
 
-This extension only works with NVDA add-on IndentNav version 2.0 or later.
+This extension only works with NVDA add-on IndentNav version 2.0 or later (including the Linux/Linda port).
+
+## Building and installing on Linux
+
+```bash
+cd vscode-extension
+npm install
+npm run package
+npx @vscode/vsce package
+code --install-extension nvda-indent-nav-accessibility-1.0.0.vsix
+```
+
+On Linux, the extension listens on a Unix domain socket at `${XDG_RUNTIME_DIR:-/tmp}/VSCodeIndentNavBridge<pid>` (mode `0600`) and cleans it up on deactivation.
 
 ## Debugging
-To verify that the extension works as expected, check if it creates a named pipe by opening powershell and typing:
+
+On Linux, verify the socket exists:
+```bash
+ls -l "${XDG_RUNTIME_DIR:-/tmp}"/VSCodeIndentNavBridge*
+```
+
+On Windows, verify the named pipe in PowerShell:
 ```
 [System.IO.Directory]::GetFiles("\\.\\pipe\\") | Where-Object { $_.StartsWith("\\.\\pipe\\VSCodeIndentNavBridge") }
 ```
-If command output is not empty, this means that extension has loaded successfully, created a named pipe and ready to listen to incoming connections from NVDA IndentNav add-on v2.0 or later.
+If command output is not empty, this means that extension has loaded successfully, created its bridge socket/pipe, and is ready to listen for incoming connections from IndentNav.
 
 ## Release Notes
 
